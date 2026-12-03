@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Browser AI Agent</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 24px;
+    }
+    .app {
+      max-width: 900px;
+      margin: 0 auto;
+      display: grid;
+      gap: 16px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+    .row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    input, select, button, textarea {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 14px;
+    }
+    input[type="text"], input[type="password"], textarea {
+      flex: 1;
+      min-width: 220px;
+    }
+    button {
+      background: var(--accent);
+      color: #062033;
+      font-weight: 600;
+      cursor: pointer;
+      border: none;
+    }
+    button.secondary {
+      background: transparent;
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .trace {
+      display: grid;
+      gap: 10px;
+      margin-top: 12px;
+    }
+    .step {
+      border-left: 3px solid var(--accent);
+      background: rgba(15, 23, 42, 0.7);
+      padding: 10px 12px;
+      border-radius: 0 8px 8px 0;
+      font-size: 14px;
+      white-space: pre-wrap;
+    }
+    .step.obs { border-left-color: var(--ok); }
+    .step.thought { border-left-color: var(--warn); }
+    .badge {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="card">
+      <h2 style="margin: 0 0 8px;">Browser AI Agent</h2>
+      <div class="row" style="margin-bottom: 10px;">
+        <select id="mode">
+          <option value="demo">Offline Demo (No API key needed)</option>
+          <option value="gemini">Gemini API (Client-side key)</option>
+        </select>
+        <input id="apiKey" type="password" placeholder="Gemini API key (optional for demo mode)" />
+        <button id="clearMem" class="secondary" type="button">Clear Memory</button>
+      </div>
+      <form id="goalForm" class="row">
+        <input id="goalInput" type="text" placeholder="Try: calculate (145 * 8) + 25, or remember city=Frankfurt" required />
+        <button type="submit">Run Agent</button>
+      </form>
+      <div style="margin-top: 8px; font-size: 12px; color: var(--muted);">
+        Note: Entering an API key directly in a browser exposes it to client-side inspection. For public production apps, route requests through a backend proxy.
+      </div>
+    </div>
+
+    <div class="card">
+      <strong>Execution Trace</strong>
+      <div id="trace" class="trace"></div>
+    </div>
+  </div>
+
+  <script>
+    const MEM_KEY = "browser_agent_memory_v1";
+    const traceEl = document.getElementById("trace");
+
+    function loadMemory() {
+      try {
+        return JSON.parse(localStorage.getItem(MEM_KEY) || "{}");
+      } catch {
+        return {};
+      }
+    }
+
+    function saveMemory(mem) {
+      localStorage.setItem(MEM_KEY, JSON.stringify(mem));
+    }
+
+    // Safe arithmetic parser supporting +, -, *, /, parentheses, and decimals
+    function safeCalc(expr) {
+      if (typeof expr !== "string") throw new Error("Invalid math expression");
+      if (/[^0-9+\-*/().\s]/.test(expr)) {
+        throw new Error("Expression contains unsupported characters");
+      }
+      const cleaned = expr;
+      if (!cleaned.trim()) throw new Error("Empty math expression");
+      const tokens = cleaned.match(/\d+\.\d+|\d+|[()+\-*/]/g);
+      if (!tokens) throw new Error("Invalid expression");
+
+      let pos = 0;
+      const peek = () => tokens[pos];
+      const consume = () => tokens[pos++];
+
+      function parseExpr() {
+        let val = parseTerm();
+        while (peek() === "+" || peek() === "-") {
+          const op = consume();
+          const rhs = parseTerm();
+          val = op === "+" ? val + rhs : val - rhs;
+        }
+        return val;
+      }
+      function parseTerm() {
+        let val = parseFactor();
+        while (peek() === "*" || peek() === "/") {
+          const op = consume();
+          const rhs = parseFactor();
+          if (op === "/" && rhs === 0) throw new Error("Division by zero");
+          val = op === "*" ? val * rhs : val / rhs;
+        }
+        return val;
+      }
+      function parseFactor() {
+        const tok = peek();
+        if (tok === "+") { consume(); return parseFactor(); }
+        if (tok === "-") { consume(); return -parseFactor(); }
+        if (tok === "(") {
+          consume();
+          const val = parseExpr();
+          if (peek() !== ")") throw new Error("Missing ')'");
+          consume();
+          return val;
+        }
+        if (tok && /^\d+(\.\d+)?$/.test(tok)) {
+          consume();
+          return Number(tok);
+        }
+        throw new Error(`Unexpected token: ${tok ?? "EOF"}`);
+      }
+
+      const result = parseExpr();
+      if (pos !== tokens.length || Number.isNaN(result)) {
+        throw new Error("Could not parse full expression");
+      }
+      return result;
+    }
+
+    const tools = {
+      calculator: ({ expression }) => String(safeCalc(expression)),
+      save_memory: ({ key, value }) => {
+        const mem = loadMemory();
+        mem[key] = value;
+        saveMemory(mem);
+        return `Saved "${key}" = "${value}"`;
+      },
+      get_memory: ({ key }) => {
+        const mem = loadMemory();
+        return key ? JSON.stringify({ [key]: mem[key] ?? null }) : JSON.stringify(mem);
+      }
+    };
+
+    function addStep(kind, label, content) {
+      const div = document.createElement("div");
+      div.className = `step ${kind}`;
+      div.innerHTML = `<div class="badge">${label}</div>${escapeHtml(content)}`;
+      traceEl.appendChild(div);
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;");
+    }
+
+    function parseJsonObject(rawText) {
+      const cleaned = rawText.replace(/```(?:json)?/gi, "").replace(/```/g, "").trim();
+      if (!cleaned) return null;
+
+      try {
+        return JSON.parse(cleaned);
+      } catch {
+        // Fall through and search for the first complete JSON object.
+      }
+
+      for (let start = cleaned.indexOf("{"); start !== -1; start = cleaned.indexOf("{", start + 1)) {
+        let depth = 0;
+        let inString = false;
+        let escaped = false;
+        for (let i = start; i < cleaned.length; i++) {
+          const char = cleaned[i];
+          if (inString) {
+            if (escaped) escaped = false;
+            else if (char === "\\") escaped = true;
+            else if (char === '"') inString = false;
+            continue;
+          }
+          if (char === '"') inString = true;
+          else if (char === "{") depth++;
+          else if (char === "}") {
+            depth--;
+            if (depth === 0) {
+              try {
+                return JSON.parse(cleaned.slice(start, i + 1));
+              } catch {
+                break;
+              }
+            }
+          }
+        }
+      }
+      return null;
+    }
+
+    async function runDemoAgent(goal) {
+      const memMatch = goal.match(/remember\s+(\w+)\s*=\s*(.+)/i);
+      if (memMatch) {
+        addStep("thought", "Thought", "User wants to store a key-value pair in browser memory.");
+        const args = { key: memMatch[1], value: memMatch[2].trim() };
+        addStep("tool", "Tool Call: save_memory", JSON.stringify(args));
+        const obs = tools.save_memory(args);
+        addStep("obs", "Observation", obs);
+        addStep("answer", "Final Answer", `Done — I saved ${args.key} as "${args.value}".`);
+        return;
+      }
+
+      if (/memory|recall|what do you remember/i.test(goal)) {
+        addStep("thought", "Thought", "Checking stored values in localStorage.");
+        addStep("tool", "Tool Call: get_memory", "{}");
+        const obs = tools.get_memory({});
+        addStep("obs", "Observation", obs);
+        addStep("answer", "Final Answer", `Here is what I have stored: ${obs}`);
+        return;
+      }
+
+      const calcMatch = goal.match(/(?:calculate|calc)?\s*([0-9+\-*/().\s]{3,})/i);
+      if (calcMatch && /[+\-*/]/.test(calcMatch[1])) {
+        addStep("thought", "Thought", "Evaluating arithmetic expression with calculator tool.");
+        const args = { expression: calcMatch[1].trim() };
+        addStep("tool", "Tool Call: calculator", JSON.stringify(args));
+        const obs = tools.calculator(args);
+        addStep("obs", "Observation", obs);
+        addStep("answer", "Final Answer", `Result: ${obs}`);
+        return;
+      }
+
+      addStep("thought", "Thought", "No tool needed; answering directly in offline demo mode.");
+      addStep(
+        "answer",
+        "Final Answer",
+        `I received: "${goal}". Try "calculate (145 * 8) + 25", "remember topic=Python", or switch to Gemini API mode with an API key.`
+      );
+    }
+
+    async function runGeminiAgent(goal, apiKey) {
+      if (!apiKey) {
+        addStep("answer", "Error", "Please enter a Gemini API key or select Offline Demo mode.");
+        return;
+      }
+
+      const systemPrompt = [
+        "You are a ReAct agent with tools: calculator(expression), save_memory(key, value), get_memory(key).",
+        "Respond ONLY with valid JSON in one of two shapes:",
+        '{"thought":"...","tool":"calculator","args":{"expression":"2+2"}}',
+        '{"thought":"...","final":"Your answer"}'
+      ].join("\n");
+
+      let history = `${systemPrompt}\nUser goal: ${goal}`;
+
+      for (let turn = 0; turn < 4; turn++) {
+        const res = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              contents: [{ role: "user", parts: [{ text: history }] }]
+            })
+          }
+        );
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error?.message || `HTTP ${res.status}`);
+        }
+
+        const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
+        const step = parseJsonObject(rawText);
+        if (!step) {
+          addStep("answer", "Final Answer", rawText || "Empty response");
+          return;
+        }
+
+        if (step.thought) addStep("thought", "Thought", step.thought);
+
+        if (step.final) {
+          addStep("answer", "Final Answer", step.final);
+          return;
+        }
+
+        if (step.tool && tools[step.tool]) {
+          addStep("tool", `Tool Call: ${step.tool}`, JSON.stringify(step.args || {}));
+          const obs = tools[step.tool](step.args || {});
+          addStep("obs", "Observation", obs);
+          history += `\nAssistant: ${JSON.stringify(step)}\nObservation: ${obs}`;
+        } else {
+          addStep("answer", "Final Answer", JSON.stringify(step, null, 2));
+          return;
+        }
+      }
+      addStep("answer", "Final Answer", "Stopped after reaching max tool steps.");
+    }
+
+    document.getElementById("goalForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      traceEl.innerHTML = "";
+      const goal = document.getElementById("goalInput").value.trim();
+      const mode = document.getElementById("mode").value;
+      const apiKey = document.getElementById("apiKey").value.trim();
+      if (!goal) return;
+
+      try {
+        if (mode === "gemini") {
+          await runGeminiAgent(goal, apiKey);
+        } else {
+          await runDemoAgent(goal);
+        }
+      } catch (err) {
+        addStep("answer", "Error", err.message || String(err));
+      }
+    });
+
+    document.getElementById("clearMem").addEventListener("click", () => {
+      localStorage.removeItem(MEM_KEY);
+      addStep("obs", "Memory", "Cleared localStorage memory.");
+    });
+  </script>
+</body>
+</html>
